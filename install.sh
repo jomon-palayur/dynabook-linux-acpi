@@ -186,7 +186,14 @@ dkms install -m "$PACKAGE_NAME" -v "$PACKAGE_VERSION"
 # 4. Reload kernel module
 echo "==> Loading toshiba_acpi kernel module..."
 modprobe -r toshiba_acpi 2>/dev/null || true
-modprobe toshiba_acpi
+modprobe toshiba_acpi || echo "WARNING: modprobe failed; try rebooting or check Secure Boot" >&2
+
+# Verify module actually bound to Dynabook ACPI device
+if [ -d /sys/devices/platform/DNBK0001:00 ] || [ -d /sys/bus/acpi/devices/DNBK0001:00 ]; then
+    echo "==> Dynabook ACPI device DNBK0001:00 bound successfully."
+else
+    echo "==> WARNING: Module loaded but DNBK0001:00 not bound. Check dmesg | grep toshiba_acpi" >&2
+fi
 
 # 5. Install keyboard-backlight daemon
 if [ -d "$DAEMON_SRC" ]; then
@@ -226,7 +233,10 @@ dkms status -m "$PACKAGE_NAME" -v "$PACKAGE_VERSION" || true
 echo -n "  Module Loaded:    "
 if lsmod | grep -q toshiba_acpi; then echo "YES (toshiba_acpi)"; else echo "NO"; fi
 echo -n "  Backlight sysfs:  "
-if [ -f /sys/bus/acpi/devices/DNBK0001:00/kbd_backlight_mode ]; then
+if [ -f /sys/devices/platform/DNBK0001:00/leds/toshiba::kbd_backlight/brightness ]; then
+    BRIGHT=$(cat /sys/devices/platform/DNBK0001:00/leds/toshiba::kbd_backlight/brightness)
+    echo "Found (brightness: $BRIGHT)"
+elif [ -f /sys/bus/acpi/devices/DNBK0001:00/kbd_backlight_mode ]; then
     MODE=$(cat /sys/bus/acpi/devices/DNBK0001:00/kbd_backlight_mode)
     echo "Found (current mode: $MODE)"
 else
