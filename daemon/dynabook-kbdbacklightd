@@ -17,14 +17,16 @@ Design highlights:
   glob discovery, and legacy device paths across all distributions.
 - Dynamic mode detection: reads available_kbd_modes to support both Type 1
   (FNZ/AUTO) and Type 2 (OFF/ON/AUTO) keyboards.
-- Auto-reconnect: gracefully handles suspend/resume, device unbinds, and module
-  reloads without crashing.
+- Self-resilient & cross-init: handles startup ordering, suspend/resume,
+  device unbinds, and module reloads with bounded exponential backoff, and
+  exits immediately and cleanly on SIGTERM/SIGINT.
 """
 
 import os
 import sys
 import time
 import glob
+import select
 import signal
 import logging
 
@@ -52,6 +54,9 @@ DEFAULT_CYCLE_TYPE2 = [0x10, 0x8, 0x2]
 # Standard fallback cycle for Type 1 keyboards: FNZ (0x1) -> AUTO (0x2)
 DEFAULT_CYCLE_TYPE1 = [0x1, 0x2]
 
+MIN_BACKOFF = 1.0
+MAX_BACKOFF = 30.0
+
 
 def find_sysfs_device_dir():
     """Locate the sysfs directory containing kbd_backlight_mode."""
@@ -63,14 +68,16 @@ def find_sysfs_device_dir():
         if os.path.isfile(os.path.join(path, "kbd_backlight_mode")):
             return path
 
-    # Dynamic search across ACPI devices
-    for match in glob.glob("/sys/bus/acpi/devices/*DNBK*"):
-        if os.path.isfile(os.path.join(match, "kbd_backlight_mode")):
-            return match
-
-    for match in glob.glob("/sys/devices/**/DNBK0001:00", recursive=True):
-        if os.path.isfile(os.path.join(match, "kbd_backlight_mode")):
-            return match
+    # Dynamic search across ACPI and platform devices (non-recursive to avoid sysfs symlink loops)
+    for pattern in (
+        "/sys/bus/acpi/devices/*DNBK*",
+        "/sys/bus/acpi/devices/TOS*",
+        "/sys/devices/platform/*DNBK*",
+        "/sys/devices/LNXSYSTM:00/*/*DNBK*",
+    ):
+        for match in glob.glob(pattern):
+            if os.path.isfile(os.path.join(match, "kbd_backlight_mode")):
+                return match
 
     return None
 
@@ -142,13 +149,26 @@ def find_toshiba_device():
     return None
 
 
+def interruptible_sleep(wake_fd, seconds):
+    """Sleep for up to `seconds`, waking immediately if `wake_fd` becomes readable."""
+    select.select([wake_fd], [], [], seconds)
+
+
 def main():
     running = True
+    exit_signal = None
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
 
     def handle_signal(signum, frame):
-        nonlocal running
-        LOG.info("Caught termination signal (%s), shutting down...", signum)
+        nonlocal running, exit_signal
+        exit_signal = signum
         running = False
+        try:
+            os.write(wake_w, b"q")
+        except OSError:
+            pass
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
@@ -156,71 +176,102 @@ def main():
     LOG.info("Starting Dynabook keyboard backlight daemon...")
 
     last_toggle = 0.0
-    DEBOUNCE = 0.15  # 150ms debounce
+    debounce = 0.15  # 150ms debounce
+    backoff = MIN_BACKOFF
 
-    while running:
-        # 1. Resolve sysfs paths
-        device_dir = find_sysfs_device_dir()
-        if not device_dir:
-            LOG.warning("Dynabook sysfs device not found. Is toshiba_acpi loaded? Retrying in 2s...")
-            time.sleep(2)
-            continue
+    try:
+        while running:
+            # 1. Resolve sysfs paths
+            device_dir = find_sysfs_device_dir()
+            if not device_dir:
+                LOG.warning(
+                    "Dynabook sysfs device not found. Is toshiba_acpi bound? Retrying in %.0fs...",
+                    backoff,
+                )
+                interruptible_sleep(wake_r, backoff)
+                backoff = min(backoff * 2, MAX_BACKOFF)
+                continue
 
-        mode_path = os.path.join(device_dir, "kbd_backlight_mode")
-        cycle = get_mode_cycle(device_dir)
-        LOG.info("Detected sysfs node: %s", mode_path)
-        LOG.info("Active mode cycle: %s", " -> ".join("0x%x" % m for m in cycle))
+            mode_path = os.path.join(device_dir, "kbd_backlight_mode")
+            cycle = get_mode_cycle(device_dir)
 
-        # 2. Locate input device
-        dev = find_toshiba_device()
-        while running and dev is None:
-            LOG.info("Waiting for 'Toshiba input device'...")
-            time.sleep(1)
+            # 2. Locate input device
             dev = find_toshiba_device()
+            if dev is None:
+                LOG.info(
+                    "Waiting for 'Toshiba input device' (retrying in %.0fs)...",
+                    backoff,
+                )
+                interruptible_sleep(wake_r, backoff)
+                backoff = min(backoff * 2, MAX_BACKOFF)
+                continue
 
-        if not running:
-            if dev:
-                dev.close()
-            break
+            # Connected: reset backoff
+            backoff = MIN_BACKOFF
+            LOG.info("Detected sysfs node: %s", mode_path)
+            LOG.info("Active mode cycle: %s", " -> ".join("0x%x" % m for m in cycle))
+            LOG.info("Listening on %s (%s)", dev.path, dev.name)
 
-        LOG.info("Listening on %s (%s)", dev.path, dev.name)
-
-        # 3. Event Loop
-        try:
-            for event in dev.read_loop():
-                if not running:
-                    break
-                if event.type != ecodes.EV_KEY:
-                    continue
-                if event.code != ecodes.KEY_KBDILLUMTOGGLE:
-                    continue
-                if event.value != 1:  # Only act on press, ignore release / autorepeat
-                    continue
-
-                now = time.time()
-                if now - last_toggle < DEBOUNCE:
-                    continue
-                last_toggle = now
-
-                cur = read_mode(mode_path)
-                if cur is None:
-                    # In case sysfs path shifted or device reset, re-probe
-                    device_dir = find_sysfs_device_dir()
-                    if device_dir:
-                        mode_path = os.path.join(device_dir, "kbd_backlight_mode")
-                        cur = read_mode(mode_path)
-
-                nxt = next_mode(cur, cycle)
-                write_mode(mode_path, nxt)
-        except OSError as e:
-            LOG.warning("Input device error (%s); connection lost. Re-probing in 2s...", e)
-            time.sleep(2)
-        finally:
+            # 3. Passive Event Loop (select on dev.fd + signal wakeup pipe)
             try:
-                dev.close()
-            except Exception:
+                while running:
+                    readable, _, _ = select.select([dev.fd, wake_r], [], [])
+                    if wake_r in readable or not running:
+                        break
+                    if dev.fd not in readable:
+                        continue
+
+                    try:
+                        events = dev.read()
+                    except BlockingIOError:
+                        continue
+
+                    for event in events:
+                        if event.type != ecodes.EV_KEY:
+                            continue
+                        if event.code != ecodes.KEY_KBDILLUMTOGGLE:
+                            continue
+                        if event.value != 1:  # Only act on press, ignore release / autorepeat
+                            continue
+
+                        now = time.monotonic()
+                        if now - last_toggle < debounce:
+                            continue
+                        last_toggle = now
+
+                        cur = read_mode(mode_path)
+                        if cur is None:
+                            # In case sysfs path shifted or device reset, re-probe
+                            device_dir = find_sysfs_device_dir()
+                            if device_dir:
+                                mode_path = os.path.join(device_dir, "kbd_backlight_mode")
+                                cur = read_mode(mode_path)
+
+                        nxt = next_mode(cur, cycle)
+                        write_mode(mode_path, nxt)
+            except OSError as e:
+                if running:
+                    LOG.warning(
+                        "Input device error (%s); connection lost. Re-probing in %.0fs...",
+                        e,
+                        backoff,
+                    )
+                    interruptible_sleep(wake_r, backoff)
+                    backoff = min(backoff * 2, MAX_BACKOFF)
+            finally:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+    finally:
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
                 pass
 
+    if exit_signal is not None:
+        LOG.info("Caught termination signal (%s), shutting down...", exit_signal)
     LOG.info("Dynabook keyboard backlight daemon terminated cleanly.")
 
 

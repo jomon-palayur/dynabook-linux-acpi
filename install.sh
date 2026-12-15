@@ -16,6 +16,9 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 
 
+# Ensure sbin directories are in PATH (e.g. when invoked via `su` without `-`)
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+
 # Ensure script is run as root
 if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     echo "ERROR: This script must be run as root (use: sudo $0)" >&2
@@ -60,28 +63,66 @@ install_pkg() {
     fi
 }
 
+# Helper to remove all registered versions of $PACKAGE_NAME (DKMS 3.x requires -v)
+remove_dkms_versions() {
+    local versions=()
+    local line ver d unique_vers
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        ver=$(printf '%s\n' "$line" | sed -n -E "s|^${PACKAGE_NAME}[/,] *([^,:]+).*|\1|p")
+        if [ -n "$ver" ]; then
+            versions+=("$ver")
+        fi
+    done < <(dkms status -m "$PACKAGE_NAME" 2>/dev/null || true)
+
+    if [ -d "/var/lib/dkms/${PACKAGE_NAME}" ]; then
+        for d in "/var/lib/dkms/${PACKAGE_NAME}"/*; do
+            [ -d "$d" ] || continue
+            ver=$(basename "$d")
+            [ "$ver" = "source" ] && continue
+            versions+=("$ver")
+        done
+    fi
+
+    unique_vers=$(printf '%s\n' "${versions[@]:-}" | awk 'NF && !seen[$0]++')
+    for ver in $unique_vers; do
+        dkms remove -m "$PACKAGE_NAME" -v "$ver" --all 2>/dev/null || \
+        dkms remove -m "$PACKAGE_NAME" -v "$ver" 2>/dev/null || true
+    done
+}
+
 # Uninstall function
 do_uninstall() {
     echo "==> Uninstalling $PACKAGE_NAME..."
 
     # Stop and remove daemon
-    if systemctl is-active --quiet dynabook-kbdbacklightd 2>/dev/null; then
-        echo "Stopping dynabook-kbdbacklightd service..."
-        systemctl stop dynabook-kbdbacklightd || true
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet dynabook-kbdbacklightd 2>/dev/null; then
+            echo "Stopping dynabook-kbdbacklightd service..."
+            systemctl stop dynabook-kbdbacklightd || true
+        fi
+        if systemctl is-enabled --quiet dynabook-kbdbacklightd 2>/dev/null; then
+            echo "Disabling legacy dynabook-kbdbacklightd service..."
+            systemctl disable dynabook-kbdbacklightd || true
+        fi
+        rm -f /etc/systemd/system/dynabook-kbdbacklightd.service
+        rm -f /etc/systemd/system/multi-user.target.wants/dynabook-kbdbacklightd.service
+        systemctl daemon-reload || true
     fi
-    if systemctl is-enabled --quiet dynabook-kbdbacklightd 2>/dev/null; then
-        echo "Disabling dynabook-kbdbacklightd service..."
-        systemctl disable dynabook-kbdbacklightd || true
-    fi
-    rm -f /etc/systemd/system/dynabook-kbdbacklightd.service
+    rm -f /etc/udev/rules.d/99-dynabook-kbdbacklight.rules
     rm -f /usr/local/bin/dynabook-kbdbacklightd
-    systemctl daemon-reload || true
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules 2>/dev/null || true
+    fi
 
     # Remove DKMS module
     if command -v dkms >/dev/null 2>&1; then
-        if dkms status | grep -q "$PACKAGE_NAME"; then
+        local dkms_existing
+        dkms_existing=$(dkms status -m "$PACKAGE_NAME" 2>/dev/null || true)
+        if [ -n "$dkms_existing" ] || [ -d "/var/lib/dkms/${PACKAGE_NAME}" ]; then
             echo "Removing $PACKAGE_NAME from DKMS..."
-            dkms remove -m "$PACKAGE_NAME" --all || true
+            remove_dkms_versions
         fi
     fi
 
@@ -166,9 +207,10 @@ fi
 echo "==> Installing DKMS module source to $DEST"
 
 # Remove any existing DKMS instances of this module to avoid conflicts
-if dkms status | grep -q "$PACKAGE_NAME"; then
+DKMS_EXISTING=$(dkms status -m "$PACKAGE_NAME" 2>/dev/null || true)
+if [ -n "$DKMS_EXISTING" ] || [ -d "/var/lib/dkms/${PACKAGE_NAME}/${PACKAGE_VERSION}" ]; then
     echo "Cleaning up prior $PACKAGE_NAME registrations in DKMS..."
-    dkms remove -m "$PACKAGE_NAME" --all || true
+    remove_dkms_versions
 fi
 
 rm -rf "$DEST"
@@ -200,17 +242,33 @@ if [ -d "$DAEMON_SRC" ]; then
     echo "==> Installing keyboard-backlight daemon..."
     cp "$DAEMON_SRC/dynabook-kbdbacklightd" /usr/local/bin/
     chmod +x /usr/local/bin/dynabook-kbdbacklightd
-    cp "$DAEMON_SRC/dynabook-kbdbacklightd.service" /etc/systemd/system/
-    systemctl daemon-reload
-    systemctl enable dynabook-kbdbacklightd
-    systemctl restart dynabook-kbdbacklightd
+
+    if command -v systemctl >/dev/null 2>&1; then
+        # Clean up any legacy boot-blocking enablement or running instance
+        systemctl stop dynabook-kbdbacklightd.service 2>/dev/null || true
+        systemctl disable dynabook-kbdbacklightd.service 2>/dev/null || true
+        rm -f /etc/systemd/system/multi-user.target.wants/dynabook-kbdbacklightd.service
+
+        cp "$DAEMON_SRC/dynabook-kbdbacklightd.service" /etc/systemd/system/
+        cp "$DAEMON_SRC/99-dynabook-kbdbacklight.rules" /etc/udev/rules.d/
+        systemctl daemon-reload
+
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules
+            udevadm trigger --subsystem-match=input --action=add
+            udevadm settle --timeout=5 || true
+        fi
+    else
+        echo "==> systemd not detected; installed /usr/local/bin/dynabook-kbdbacklightd."
+        echo "    Start it via your init system (OpenRC/runit) or desktop autostart."
+    fi
 else
     echo "==> WARNING: daemon directory not found at $DAEMON_SRC"
 fi
 
 # 6. Secure Boot note
 if command -v mokutil >/dev/null 2>&1; then
-    if mokutil --sb-state 2>/dev/null | grep -qi "enabled"; then
+    if mokutil --sb-state 2>/dev/null | grep -i "enabled" >/dev/null; then
         echo ""
         echo "------------------------------------------------------------------"
         echo " NOTE: Secure Boot is enabled on this system."
@@ -231,7 +289,7 @@ echo "=========================================================="
 echo -n "  DKMS Status:      "
 dkms status -m "$PACKAGE_NAME" -v "$PACKAGE_VERSION" || true
 echo -n "  Module Loaded:    "
-if lsmod | grep -q toshiba_acpi; then echo "YES (toshiba_acpi)"; else echo "NO"; fi
+if lsmod | grep "^toshiba_acpi " >/dev/null; then echo "YES (toshiba_acpi)"; else echo "NO"; fi
 echo -n "  Backlight sysfs:  "
 if [ -f /sys/devices/platform/DNBK0001:00/leds/toshiba::kbd_backlight/brightness ]; then
     BRIGHT=$(cat /sys/devices/platform/DNBK0001:00/leds/toshiba::kbd_backlight/brightness)
@@ -243,10 +301,14 @@ else
     echo "Pending (check dmesg | grep toshiba_acpi)"
 fi
 echo -n "  Daemon Status:    "
-if systemctl is-active --quiet dynabook-kbdbacklightd; then
-    echo "Active (running)"
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet dynabook-kbdbacklightd; then
+        echo "Active (running, udev-triggered)"
+    else
+        echo "Inactive (starts automatically via udev when Toshiba input device appears)"
+    fi
 else
-    echo "Inactive (check: systemctl status dynabook-kbdbacklightd)"
+    echo "Manual/non-systemd (/usr/local/bin/dynabook-kbdbacklightd)"
 fi
 echo "=========================================================="
 echo "Press your Fn keyboard backlight key to test."

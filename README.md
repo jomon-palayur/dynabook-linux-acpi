@@ -27,7 +27,7 @@ Furthermore, an independent bug in `toshiba_acpi.c` caused hotkey functions to "
 - **FIFO Drain Fix**: Loops until the event ring buffer is empty, ensuring instant and accurate hotkey responses with zero lag.
 - **Cross-Distro & Multi-Kernel DKMS**: Fully compatible with Linux **5.15 LTS, 6.1 LTS, 6.6 LTS, 6.12 LTS, and 7.x+** (including the Linux 7.3 `acpi_device_pnp.device_class` API change).
 - **Auto-Compiler Detection**: Automatically detects Clang-built kernels (CachyOS, OpenEmbedded, custom LLVM builds) and applies `LLVM=1`, while defaulting to GCC on Fedora, Debian/Ubuntu, and Arch.
-- **Passive Backlight Daemon**: A background service (`dynabook-kbdbacklightd`) that listens for `KEY_KBDILLUMTOGGLE` to cycle modes (`OFF -> ON -> AUTO`) via sysfs while preserving desktop OSD animations (GNOME, KDE Plasma).
+- **Zero-Blocking udev Activation & Passive Backlight Daemon**: `dynabook-kbdbacklightd` is activated asynchronously via a udev rule (`99-dynabook-kbdbacklight.rules`) only when `"Toshiba input device"` appears (0 ms impact on `multi-user.target` boot time). It listens passively for `KEY_KBDILLUMTOGGLE` to cycle modes (`OFF -> ON -> AUTO`) via sysfs while preserving desktop OSD animations (GNOME, KDE Plasma), and uses bounded exponential backoff for non-systemd init systems (OpenRC, runit).
 
 ---
 
@@ -86,12 +86,15 @@ sudo dkms install -m toshiba_acpi_dynabook -v 0.25
 sudo modprobe -r toshiba_acpi 2>/dev/null || true
 sudo modprobe toshiba_acpi
 
-# 3. Install keyboard backlight daemon
+# 3. Install keyboard backlight daemon (udev-triggered, zero boot blocking)
 sudo cp daemon/dynabook-kbdbacklightd /usr/local/bin/
 sudo chmod +x /usr/local/bin/dynabook-kbdbacklightd
 sudo cp daemon/dynabook-kbdbacklightd.service /etc/systemd/system/
+sudo cp daemon/99-dynabook-kbdbacklight.rules /etc/udev/rules.d/
+sudo systemctl disable dynabook-kbdbacklightd.service 2>/dev/null || true
 sudo systemctl daemon-reload
-sudo systemctl enable --now dynabook-kbdbacklightd
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=input --action=add
 ```
 
 ---
@@ -146,7 +149,7 @@ echo 0x10 | sudo tee "$BACKLIGHT/kbd_backlight_mode"
 ## Project Structure
 
 - **[`dkms/`](file:///home/jomon/Documents/GitHub/dynabook-linux-acpi/dkms)**: DKMS packaging files (`toshiba_acpi.c`, `dkms.conf`, `Makefile`) with multi-kernel compatibility and Clang/LLVM detection.
-- **[`daemon/`](file:///home/jomon/Documents/GitHub/dynabook-linux-acpi/daemon)**: `dynabook-kbdbacklightd` passive Python evdev daemon and systemd service unit.
+- **[`daemon/`](file:///home/jomon/Documents/GitHub/dynabook-linux-acpi/daemon)**: `dynabook-kbdbacklightd` passive Python evdev daemon, systemd unit, and udev trigger rule (`99-dynabook-kbdbacklight.rules`).
 - **[`submission/`](file:///home/jomon/Documents/GitHub/dynabook-linux-acpi/submission)**: Linux kernel upstream patch series and cover letter formatted for `platform-driver-x86@vger.kernel.org`.
 - **[`install.sh`](file:///home/jomon/Documents/GitHub/dynabook-linux-acpi/install.sh)**: Cross-distro installer and uninstaller script.
 - **[`investigation.md`](file:///home/jomon/Documents/GitHub/dynabook-linux-acpi/investigation.md)**: Reverse-engineering documentation, ACPI DSDT disassembly, and EC register analysis.
@@ -165,12 +168,16 @@ sudo ./install.sh --uninstall
 Or manually:
 
 ```sh
-sudo systemctl disable --now dynabook-kbdbacklightd
+sudo systemctl stop dynabook-kbdbacklightd 2>/dev/null || true
+sudo systemctl disable dynabook-kbdbacklightd 2>/dev/null || true
 sudo rm -f /etc/systemd/system/dynabook-kbdbacklightd.service
+sudo rm -f /etc/systemd/system/multi-user.target.wants/dynabook-kbdbacklightd.service
+sudo rm -f /etc/udev/rules.d/99-dynabook-kbdbacklight.rules
 sudo rm -f /usr/local/bin/dynabook-kbdbacklightd
 sudo systemctl daemon-reload
+sudo udevadm control --reload-rules
 
-sudo dkms remove -m toshiba_acpi_dynabook --all
+sudo dkms remove -m toshiba_acpi_dynabook -v 0.25 --all
 sudo rm -rf /usr/src/toshiba_acpi_dynabook-*
 sudo depmod -a
 sudo modprobe -r toshiba_acpi 2>/dev/null || true
